@@ -31,12 +31,24 @@ void top_p_sampling_from_probs(at::Tensor probs, at::Tensor output,
                                std::optional<at::Tensor> maybe_indices,
                                std::optional<at::Tensor> maybe_top_p_arr, double top_p_val,
                                bool deterministic, std::optional<at::Generator> gen);
-
-void top_k_sampling_from_probs(at::Tensor probs, at::Tensor output,
-                               std::optional<at::Tensor> maybe_indices,
-                               std::optional<at::Tensor> maybe_top_k_arr, int64_t top_k_val,
-                               bool deterministic, std::optional<at::Generator> gen);
-
+// void top_p_sampling_from_probs(at::Tensor probs, at::Tensor output,
+//                                std::optional<at::Tensor> maybe_indices,
+//                                std::optional<at::Tensor> maybe_top_p_arr, double top_p_val,
+//                                bool deterministic, std::optional<at::Tensor> maybe_mask_buffer, double tau,
+//                                std::optional<at::Generator> gen);
+// void top_k_sampling_from_probs(at::Tensor probs, at::Tensor output,
+//                                std::optional<at::Tensor> maybe_indices,
+//                                std::optional<at::Tensor> maybe_top_k_arr, int64_t top_k_val,
+//                                bool deterministic, std::optional<at::Generator> gen);
+void top_k_sampling_from_probs(
+    at::Tensor probs, at::Tensor output,
+    std::optional<at::Tensor> maybe_indices,
+    std::optional<at::Tensor> maybe_top_k_arr, int64_t top_k_val,
+    bool deterministic,
+    std::optional<at::Tensor> maybe_mask_buffer,
+    std::optional<at::Tensor> maybe_mask_indices,  // 新增：每样本的掩码行号（-1 表示无掩码）
+    double tau,
+    std::optional<at::Generator> gen);
 void min_p_sampling_from_probs(at::Tensor probs, at::Tensor output,
                                std::optional<at::Tensor> maybe_indices,
                                std::optional<at::Tensor> maybe_min_p_arr, double min_p_val,

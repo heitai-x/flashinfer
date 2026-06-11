@@ -187,7 +187,7 @@ def get_sampling_module():
         sample = torch.empty(probs.size(0), dtype=torch.int32, device=probs.device)
         return sample
 
-    # torch library for top_k_sampling_from_probs
+    # torch library for top_k_sampling_from_probs  —— 放在 get_sampling_module() 内
 
     @register_custom_op("flashinfer::top_k_sampling_from_probs", mutates_args=())
     def top_k_sampling_from_probs(
@@ -196,12 +196,24 @@ def get_sampling_module():
         maybe_top_k_arr: Optional[torch.Tensor],
         top_k_val: int,
         deterministic: bool,
-        generator: Optional[torch.Generator],
+        # 新增/保持
+        mask_buffer: Optional[torch.Tensor] = None,  # int32 [rows, ceil(V/32)]
+        mask_indices: Optional[torch.Tensor] = None, # int32 [B] 行号；无掩码为 -1
+        tau: float = 1.0,
+        generator: Optional[torch.Generator] = None,
     ) -> torch.Tensor:
         device = probs.device
-        probs = probs.float()
+        if probs.dtype is not torch.float32:
+            probs = probs.float()
         batch_size = indices.size(0) if indices is not None else probs.size(0)
-        maybe_top_k_arr = maybe_top_k_arr.int() if maybe_top_k_arr is not None else None
+
+        if maybe_top_k_arr is not None and maybe_top_k_arr.dtype is not torch.int32:
+            maybe_top_k_arr = maybe_top_k_arr.int()
+        if mask_buffer is not None and mask_buffer.dtype is not torch.int32:
+            mask_buffer = mask_buffer.int()
+        if mask_indices is not None and mask_indices.dtype is not torch.int32:
+            mask_indices = mask_indices.int()
+
         samples = torch.empty(batch_size, dtype=torch.int32, device=device)
         module.top_k_sampling_from_probs.default(
             probs,
@@ -210,9 +222,13 @@ def get_sampling_module():
             maybe_top_k_arr,
             top_k_val,
             deterministic,
+            mask_buffer,     # 位置与 C++ 对齐
+            mask_indices,    # 新增：与 C++ 对齐
+            tau,
             generator,
         )
         return samples
+
 
     @register_fake_op("flashinfer::top_k_sampling_from_probs")
     def _fake_top_k_sampling_from_probs(
@@ -221,11 +237,15 @@ def get_sampling_module():
         maybe_top_k_arr: Optional[torch.Tensor],
         top_k_val: int,
         deterministic: bool,
-        generator: Optional[torch.Generator],
+        mask_buffer: Optional[torch.Tensor] = None,
+        mask_indices: Optional[torch.Tensor] = None,
+        tau: float = 1.0,
+        generator: Optional[torch.Generator] = None,
     ) -> torch.Tensor:
         batch_size = indices.size(0) if indices is not None else probs.size(0)
         sample = torch.empty(batch_size, dtype=torch.int32, device=probs.device)
         return sample
+
 
     # torch library for min_p_sampling_from_probs
 
@@ -431,8 +451,6 @@ def get_sampling_module():
         draft_probs: torch.Tensor,
         draft_token_ids: torch.Tensor,
         target_probs: torch.Tensor,
-        output_accepted_token_num: torch.Tensor,
-        output_emitted_draft_token_num: torch.Tensor,
         deterministic: bool,
         generator: Optional[torch.Generator],
     ) -> torch.Tensor:
@@ -461,6 +479,19 @@ def _to_tensor_scalar_tuple(x):
         return (x, 0)
     else:
         return (None, x)
+
+# -------------------- 新增：按 32 对齐补零的工具函数（仅此一处新增） --------------------
+def _pad_last_dim_to_multiple(x: torch.Tensor, multiple: int = 32) -> torch.Tensor:
+    """Pad last dimension to a multiple with zeros. No-op if already aligned."""
+    v = x.size(-1)
+    v_pad = ((v + multiple - 1) // multiple) * multiple
+    if v_pad == v:
+        return x
+    pad_cols = v_pad - v
+    pad_shape = list(x.shape[:-1]) + [pad_cols]
+    pad = torch.zeros(pad_shape, dtype=x.dtype, device=x.device)
+    return torch.cat([x, pad], dim=-1)
+# ----------------------------------------------------------------------------------
 
 
 def softmax(
@@ -641,7 +672,6 @@ def sampling_from_probs(
         probs, indices, deterministic, generator
     )
 
-
 def top_p_sampling_from_probs(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
@@ -726,85 +756,25 @@ def top_p_sampling_from_probs(
 
 def top_k_sampling_from_probs(
     probs: torch.Tensor,
-    top_k: Union[torch.Tensor, int],
-    indices: Optional[torch.Tensor] = None,
-    deterministic: bool = True,
+    indices: Optional[torch.Tensor],
+    maybe_top_k_arr: Optional[torch.Tensor],
+    top_k_val: int,
+    deterministic: bool,
+    mask_buffer: Optional[torch.Tensor] = None,  # int32 [rows, ceil(V/32)]
+    mask_indices: Optional[torch.Tensor] = None, # int32 [B], 行号；无掩码传 -1
+    tau: Optional[float] = 1.0,
     generator: Optional[torch.Generator] = None,
     check_nan: bool = False,
 ) -> torch.Tensor:
-    r"""Fused GPU kernel for top-k sampling from probabilities,
-    this operator implements GPU-based rejection sampling without explicit sorting.
-    Check the `blog post <https://flashinfer.ai/2025/03/10/sampling.html>`_ for more details.
 
-    The multiple rounds of rejection sampling are implemented in a single CUDA kernel,
-    which is more efficient than the naive implementation that launches a series of kernels.
-
-    Parameters
-    ----------
-    probs: torch.Tensor
-        Probabilities for sampling. When indices is not provided, shape should be ``(batch_size, num_classes)``
-        and the i-th output will be sampled from the i-th row of probabilities. When indices is provided,
-        shape should be ``(unique_batch_size, num_classes)`` where unique_batch_size is the number of unique
-        probability distributions.
-    top_k: Union[torch.Tensor, int]
-        Either a scalar or a tensor of shape ``(batch_size,)``, representing the threshold for top-k sampling.
-        If a scalar, the same threshold is used for all requests.
-        If a tensor, each request has its own threshold.
-    indices: Optional[torch.Tensor]
-        Optional indices tensor of shape ``(batch_size,)`` that maps each output to a row in probs.
-        For example, if indices[i] = j, then the i-th output will be sampled from probs[j].
-        This allows reusing the same probability distribution for multiple outputs.
-        If indices is not provided, the i-th output will be sampled from the i-th row of probs.
-    deterministic: bool
-        Whether to use deterministic kernel implementation, default is ``True``.
-    generator: Optional[torch.Generator]
-        A random number generator for the operation.
-    check_nan: bool
-        Whether to check nan in :attr:`probs`, default is ``False``.
-
-    Returns
-    -------
-    samples: torch.Tensor
-        Sampled categories, shape ``(batch_size,)``.
-
-    Examples
-    --------
-
-    >>> import torch
-    >>> import flashinfer
-    >>> torch.manual_seed(42)
-    >>> batch_size = 4
-    >>> vocab_size = 5
-    >>> top_k = 1
-    >>> pre_norm_prob = torch.rand(batch_size, vocab_size).to(0)
-    >>> norm_prob = pre_norm_prob / pre_norm_prob.sum(dim=-1, keepdim=True)
-    >>> norm_prob
-    tensor([[0.2499, 0.2592, 0.1085, 0.2718, 0.1106],
-            [0.2205, 0.0942, 0.2912, 0.3452, 0.0489],
-            [0.2522, 0.1602, 0.2346, 0.1532, 0.2000],
-            [0.1543, 0.3182, 0.2062, 0.0958, 0.2255]], device='cuda:0')
-    >>> samples = flashinfer.sampling.top_k_sampling_from_probs(norm_prob, top_k)
-    >>> samples
-    tensor([3, 3, 0, 1], device='cuda:0', dtype=torch.int32)
-
-
-    Note
-    ----
-    This function expects float32 inputs, and the output is int32.
-
-    See Also
-    --------
-    top_k_top_p_sampling_from_probs
-    top_p_sampling_from_probs
-    top_k_renorm_probs
-    """
     if check_nan:
         if torch.any(torch.isnan(probs)):
             raise ValueError("Input probs contains NaN.")
-    return get_sampling_module().top_k_sampling_from_probs(
-        probs, indices, *_to_tensor_scalar_tuple(top_k), deterministic, generator
-    )
 
+    return get_sampling_module().top_k_sampling_from_probs(
+        probs, indices, maybe_top_k_arr, top_k_val, deterministic,
+        mask_buffer, mask_indices, 1.0 if tau is None else float(tau), generator
+    )
 
 def min_p_sampling_from_probs(
     probs: torch.Tensor,
@@ -891,6 +861,8 @@ def top_k_top_p_sampling_from_logits(
     indices: Optional[torch.Tensor] = None,
     filter_apply_order: str = "top_k_first",
     deterministic: bool = True,
+    mask_buffer: Optional[torch.Tensor] = None,  # int32 [B, ceil(V/32)]
+    tau: float = 1.0,
     generator: Optional[torch.Generator] = None,
     check_nan: bool = False,
 ) -> torch.Tensor:

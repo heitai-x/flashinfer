@@ -1,3 +1,4 @@
+//不加top-1
 /*
  * Copyright (c) 2024 by FlashInfer team.
  *
@@ -15,7 +16,7 @@
  */
 #ifndef FLASHINFER_SAMPLING_CUH_
 #define FLASHINFER_SAMPLING_CUH_
-
+#include <math_constants.h>
 #include <cuda.h>
 #include <curand.h>
 #include <curand_kernel.h>
@@ -829,19 +830,144 @@ __global__ void SamplingFromProbKernel(DType* probs, IdType* output, IdType* ind
   output[bx] = sampled_id;
 }
 
+// template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+//           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
+//           typename DType, typename IdType>
+// __global__ void TopKSamplingFromProbKernel(DType* probs, IdType* output, IdType* indices,
+//                                            IdType* top_k_arr, uint32_t top_k_val, uint32_t d,
+//                                            uint64_t philox_seed, uint64_t philox_offset) {
+//   const uint32_t batch_size = gridDim.x;
+//   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+//   curandStatePhilox4_32_10_t state;
+//   curand_init(philox_seed, bx, philox_offset, &state);
+//   const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[bx];
+//   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
+
+//   extern __shared__ __align__(
+//       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
+//       uint8_t smem_sampling[];
+//   auto& temp_storage =
+//       reinterpret_cast<SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>&>(
+//           smem_sampling);
+
+//   vec_t<float, VEC_SIZE> probs_vec;
+//   float aggregate;
+//   float q = 1;
+//   double low = 0, high = 1.f;
+//   int sampled_id;
+//   int round = 0;
+//   do {
+//     round += 1;
+//     temp_storage.sampled_id = d;
+//     __syncthreads();
+//     float u = curand_uniform(&state) * q;
+//     aggregate = 0;
+// #pragma unroll 2
+//     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+//       probs_vec.fill(0);
+//       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+//         probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+//       }
+
+//       DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
+//                              DETERMINISTIC>(
+//           i, d, [&](float x) { return x > low; }, u, probs_vec, aggregate, &temp_storage);
+//       if (aggregate > u) {
+//         break;
+//       }
+//     }
+//     __syncthreads();
+//     sampled_id = temp_storage.sampled_id;
+//     if (sampled_id == d) {
+//       // NOTE(Zihao): this would happen when u is very close to 1
+//       // and the sum of probabilities is smaller than u
+//       // In this case, we use the last valid index as the sampled id
+//       sampled_id = temp_storage.last_valid_id;
+//     }
+//     double pivot_0 = probs[row_idx * d + sampled_id];
+//     double pivot_1 = (pivot_0 + high) / 2;
+
+//     ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
+// #pragma unroll 2
+//     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+//       probs_vec.fill(0);
+//       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+//         probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+//       }
+
+//       ValueCount<float> probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
+// #pragma unroll
+//       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+//         probs_gt_pivot_0[j] = {
+//             (probs_vec[j] > pivot_0) ? probs_vec[j] : 0,
+//             (probs_vec[j] > pivot_0 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
+//         probs_gt_pivot_1[j] = {
+//             (probs_vec[j] > pivot_1) ? probs_vec[j] : 0,
+//             (probs_vec[j] > pivot_1 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
+//       }
+
+//       aggregate_gt_pivot_0 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
+//                                   temp_storage.block_prim.reduce_value_count)
+//                                   .Sum<VEC_SIZE>(probs_gt_pivot_0);
+//       if (tx == 0) {
+//         temp_storage.block_aggregate.pair = aggregate_gt_pivot_0;
+//       }
+//       __syncthreads();
+//       aggregate_gt_pivot_0 = temp_storage.block_aggregate.pair;
+
+//       aggregate_gt_pivot_1 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
+//                                   temp_storage.block_prim.reduce_value_count)
+//                                   .Sum<VEC_SIZE>(probs_gt_pivot_1);
+//       if (tx == 0) {
+//         temp_storage.block_aggregate.pair = aggregate_gt_pivot_1;
+//       }
+//       __syncthreads();
+//       aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
+//     }
+//     if (aggregate_gt_pivot_0.count < k) {
+//       // case 1: pivot_0 accepted
+//       break;
+//     }
+//     if (aggregate_gt_pivot_1.count < k) {
+//       // case 2: pivot_0 rejected, pivot_1 accepted
+//       low = pivot_0;
+//       high = pivot_1;
+//       q = aggregate_gt_pivot_0.value;
+//     } else {
+//       // case 3: pivot_0 rejected, pivot_1 rejected
+//       low = pivot_1;
+//       q = aggregate_gt_pivot_1.value;
+//     }
+//   } while (low < high);
+//   __syncthreads();
+//   if (tx == 0) {
+//     output[bx] = sampled_id;
+//   }
+// }
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
           typename DType, typename IdType>
-__global__ void TopKSamplingFromProbKernel(DType* probs, IdType* output, IdType* indices,
-                                           IdType* top_k_arr, uint32_t top_k_val, uint32_t d,
-                                           uint64_t philox_seed, uint64_t philox_offset) {
-  const uint32_t batch_size = gridDim.x;
+__global__ void TopKSamplingFromProbKernel(
+    DType* probs, IdType* output, IdType* indices,
+    IdType* top_k_arr, uint32_t top_k_val, uint32_t d,
+    uint64_t philox_seed, uint64_t philox_offset,
+    // ===== CP 新增参数 =====
+    const uint32_t* __restrict__ guide_mask_bits,  // 位集（每行 d 位，按 32bit 打包）
+    const int32_t*  __restrict__ mask_indices,     // 每样本的掩码行号；-1 表示无掩码
+    float tau) {
+
+  static_assert(BLOCK_THREADS % 32 == 0, "BLOCK_THREADS must be a multiple of 32.");
+
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+
+  // RNG 与原版一致
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[bx];
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
 
+  const uint32_t k       = (top_k_arr == nullptr) ? top_k_val : static_cast<uint32_t>(top_k_arr[bx]);
+  const uint32_t row_idx = (indices   == nullptr) ? bx        : static_cast<uint32_t>(indices[bx]);
+
+  // 共享临时存储（沿用原版）
   extern __shared__ __align__(
       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
       uint8_t smem_sampling[];
@@ -849,60 +975,104 @@ __global__ void TopKSamplingFromProbKernel(DType* probs, IdType* output, IdType*
       reinterpret_cast<SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>&>(
           smem_sampling);
 
+  // ===== 掩码选择 =====
+  const int32_t mrow = (mask_indices ? mask_indices[bx] : -1);
+  const bool enable_cp = (guide_mask_bits != nullptr) && (mrow >= 0);
+  const size_t words_per_row = (static_cast<size_t>(d) + 31) >> 5;
+  const uint32_t* __restrict__ row_bits =
+      enable_cp ? (guide_mask_bits + static_cast<size_t>(mrow) * words_per_row) : nullptr;
+
+  // 行基址，避免重复乘法
+  const DType* __restrict__ row_probs = probs + static_cast<size_t>(row_idx) * d;
+
+  // ===== CP：A 的 warp/block 规约缓冲（全局最大 pj）=====
+  constexpr int WARPS_PER_BLOCK = BLOCK_THREADS / 32;
+  __shared__ float cp_warp_pA[WARPS_PER_BLOCK];
+  __shared__ int   cp_warp_tA[WARPS_PER_BLOCK];
+  __shared__ float cp_pA_sh;
+  __shared__ int   cp_tA_sh;
+
   vec_t<float, VEC_SIZE> probs_vec;
-  float aggregate;
-  float q = 1;
-  double low = 0, high = 1.f;
-  int sampled_id;
-  int round = 0;
+  float  aggregate;
+  float  q = 1.f;
+  double low = 0.0, high = 1.0;
+  int    sampled_id;
+  int    round = 0;
+  bool   cp_reduced = false;
+
+  tau = fmaxf(tau, 0.f);
+
   do {
     round += 1;
     temp_storage.sampled_id = d;
     __syncthreads();
+
+    // ---------- Pass 1：原版一次采样 ----------
     float u = curand_uniform(&state) * q;
-    aggregate = 0;
+    aggregate = 0.f;
+
 #pragma unroll 2
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
-      probs_vec.fill(0);
-      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      probs_vec.fill(0.f);
+      const uint32_t base = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+      if (base < d) {
+        probs_vec.cast_load(row_probs + base);
       }
-
-      DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
-                             DETERMINISTIC>(
+      DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
           i, d, [&](float x) { return x > low; }, u, probs_vec, aggregate, &temp_storage);
-      if (aggregate > u) {
-        break;
-      }
+      if (aggregate > u) break;
     }
     __syncthreads();
+
     sampled_id = temp_storage.sampled_id;
-    if (sampled_id == d) {
-      // NOTE(Zihao): this would happen when u is very close to 1
-      // and the sum of probabilities is smaller than u
-      // In this case, we use the last valid index as the sampled id
+    if (sampled_id == (int)d) {
+      // 原版兜底：u≈1 且概率和 < u
       sampled_id = temp_storage.last_valid_id;
     }
-    double pivot_0 = probs[row_idx * d + sampled_id];
-    double pivot_1 = (pivot_0 + high) / 2;
 
-    ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
+    // 枢轴（本轮采样概率），double 精度
+    double pivot_0 = static_cast<double>(row_probs[static_cast<uint32_t>(sampled_id)]);
+    double pivot_1 = (pivot_0 + high) / 2.0;
+
+    // ---------- Pass 2：统计 >pivot_0 / >pivot_1；并行计算 “A 的全域最大 pj” ----------
+    ValueCount<float> aggregate_gt_pivot_0{0.f, 0u};
+    ValueCount<float> aggregate_gt_pivot_1{0.f, 0u};
+
+    // 线程本地：A 的最大 pj
+    float local_pA = -1e30f;  int local_tA = -1;
+    const int warp_id = tx >> 5;
+    const int lane    = tx & 31;
+    uint32_t last_w = 0xFFFFFFFFu, word_cache = 0u;  // 位字微缓存
+
 #pragma unroll 2
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
-      probs_vec.fill(0);
-      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      probs_vec.fill(0.f);
+      const uint32_t base = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+      if (base < d) {
+        probs_vec.cast_load(row_probs + base);
       }
 
-      ValueCount<float> probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
+      ValueCount<float> probs_gt_pivot_0[VEC_SIZE];
+      ValueCount<float> probs_gt_pivot_1[VEC_SIZE];
+
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        probs_gt_pivot_0[j] = {
-            (probs_vec[j] > pivot_0) ? probs_vec[j] : 0,
-            (probs_vec[j] > pivot_0 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
-        probs_gt_pivot_1[j] = {
-            (probs_vec[j] > pivot_1) ? probs_vec[j] : 0,
-            (probs_vec[j] > pivot_1 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
+        const uint32_t gid = base + j;
+        if (gid >= d) { probs_gt_pivot_0[j] = {0.f, 0u}; probs_gt_pivot_1[j] = {0.f, 0u}; continue; }
+
+        const float pj = probs_vec[j];
+
+        probs_gt_pivot_0[j] = { (pj > pivot_0) ? pj : 0.f,
+                                (pj > pivot_0) ? 1u : 0u };
+        probs_gt_pivot_1[j] = { (pj > pivot_1) ? pj : 0.f,
+                                (pj > pivot_1) ? 1u : 0u };
+
+        if (enable_cp && !cp_reduced) {
+          const uint32_t w = gid >> 5, b = gid & 31;
+          if (w != last_w) { word_cache = row_bits[w]; last_w = w; }
+          const bool inA = ((word_cache >> b) & 1u) != 0u;
+          if (inA && pj > local_pA) { local_pA = pj; local_tA = static_cast<int>(gid); }
+        }
       }
 
       aggregate_gt_pivot_0 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
@@ -923,8 +1093,32 @@ __global__ void TopKSamplingFromProbKernel(DType* probs, IdType* output, IdType*
       __syncthreads();
       aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
     }
+
+    if (enable_cp && !cp_reduced) {
+      cp_reduced = true;
+
+      for (int off = 16; off > 0; off >>= 1) {
+        const float v2 = __shfl_down_sync(0xFFFFFFFFu, local_pA, off);
+        const int   i2 = __shfl_down_sync(0xFFFFFFFFu, local_tA, off);
+        if (v2 > local_pA) { local_pA = v2; local_tA = i2; }
+      }
+      if (lane == 0) { cp_warp_pA[warp_id] = local_pA; cp_warp_tA[warp_id] = local_tA; }
+      __syncthreads();
+
+      if (warp_id == 0 && lane == 0) {
+        float best_pA = -1e30f; int best_tA = -1;
+#pragma unroll
+        for (int w = 0; w < WARPS_PER_BLOCK; ++w) {
+          const float vA = cp_warp_pA[w]; const int iA = cp_warp_tA[w];
+          if (vA > best_pA) { best_pA = vA; best_tA = iA; }
+        }
+        cp_pA_sh = best_pA; cp_tA_sh = best_tA;
+      }
+      __syncthreads();
+    }
+
     if (aggregate_gt_pivot_0.count < k) {
-      // case 1: pivot_0 accepted
+      low = pivot_0;
       break;
     }
     if (aggregate_gt_pivot_1.count < k) {
@@ -940,7 +1134,16 @@ __global__ void TopKSamplingFromProbKernel(DType* probs, IdType* output, IdType*
   } while (low < high);
   __syncthreads();
   if (tx == 0) {
-    output[bx] = sampled_id;
+    int out_id = sampled_id;
+
+    if (enable_cp && cp_tA_sh >= 0) {
+      const float p_samp_final = static_cast<float>(row_probs[static_cast<uint32_t>(sampled_id)]);
+      const float need_p       = fmaxf(tau * p_samp_final, static_cast<float>(low)); 
+      if (cp_pA_sh > need_p) {
+        out_id = cp_tA_sh;
+      }
+    }
+    output[bx] = static_cast<IdType>(out_id);
   }
 }
 
@@ -1430,30 +1633,77 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, IdType* indices, uint32_t
   return cudaSuccess;
 }
 
+// template <typename T, typename IdType>
+// cudaError_t TopKSamplingFromProb(T* probs, IdType* output, IdType* indices, T* top_k_arr,
+//                                  uint32_t batch_size, uint32_t top_k_val, uint32_t d,
+//                                  bool deterministic, uint64_t philox_seed, uint64_t philox_offset,
+//                                  cudaStream_t stream = 0) {
+//   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+
+//   auto compute_capacity = GetCudaComputeCapability();
+//   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
+//     const uint32_t smem_size = sizeof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO>);
+//     dim3 nblks(batch_size);
+//     dim3 nthrs(BLOCK_THREADS);
+//     void* args[] = {&probs,     &output, &indices,     &top_k_arr,
+//                     &top_k_val, &d,      &philox_seed, &philox_offset};
+
+//     DISPATCH_ALIGNED_VEC_SIZE(
+//         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
+//           auto kernel = TopKSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
+//                                                    DETERMINISTIC, T, IdType>;
+//           FLASHINFER_CUDA_CALL(
+//               cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+//           FLASHINFER_CUDA_CALL(
+//               cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+//         })});
+//     return cudaSuccess;
+//   });
+// }
+
 template <typename T, typename IdType>
-cudaError_t TopKSamplingFromProb(T* probs, IdType* output, IdType* indices, T* top_k_arr,
-                                 uint32_t batch_size, uint32_t top_k_val, uint32_t d,
-                                 bool deterministic, uint64_t philox_seed, uint64_t philox_offset,
-                                 cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+cudaError_t TopKSamplingFromProb(
+    T* probs, IdType* output, IdType* indices, IdType* top_k_arr,
+    uint32_t batch_size, uint32_t top_k_val, uint32_t d,
+    bool deterministic, uint64_t philox_seed, uint64_t philox_offset,
+    // ---- 新增三参 ----
+    const uint32_t* guide_mask_bits, const int32_t* mask_indices, float tau,
+    cudaStream_t stream = 0) {
+
+  // 与内核 VEC_SIZE 分发一致（按 16B 对齐）
+  const uint32_t vec_size = std::gcd<uint32_t>(16u / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
-    const uint32_t smem_size = sizeof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO>);
+    using TempStorageT =
+        SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO>;
+    const uint32_t smem_size = sizeof(TempStorageT);
+
     dim3 nblks(batch_size);
     dim3 nthrs(BLOCK_THREADS);
-    void* args[] = {&probs,     &output, &indices,     &top_k_arr,
-                    &top_k_val, &d,      &philox_seed, &philox_offset};
 
-    DISPATCH_ALIGNED_VEC_SIZE(
-        vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
-          auto kernel = TopKSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
-                                                   DETERMINISTIC, T, IdType>;
-          FLASHINFER_CUDA_CALL(
-              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-          FLASHINFER_CUDA_CALL(
-              cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
-        })});
+    // 参数顺序必须与 kernel 保持一致
+    void* args[] = {
+        &probs, &output, &indices, &top_k_arr,
+        &top_k_val, &d, &philox_seed, &philox_offset,
+        &guide_mask_bits, &mask_indices, &tau
+    };
+
+    DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
+      DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
+        // 原版风格：函数名在此处衰变为函数指针
+        auto kernel =
+            TopKSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO,
+                                       VEC_SIZE, DETERMINISTIC, T, IdType>;
+        FLASHINFER_CUDA_CALL(
+            cudaFuncSetAttribute(kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 smem_size));
+        FLASHINFER_CUDA_CALL(
+            cudaLaunchKernel((void*)kernel, nblks, nthrs, args,
+                             smem_size, stream));
+      })
+    });
     return cudaSuccess;
   });
 }

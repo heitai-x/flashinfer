@@ -24,7 +24,7 @@ def _create_data_dir():
     def ln(source: str, target: str) -> None:
         src = _root / source
         dst = _data_dir / target
-        if dst.exists():
+        if dst.exists() or dst.is_symlink():
             if dst.is_symlink():
                 dst.unlink()
             elif dst.is_dir():
